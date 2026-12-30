@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -115,17 +116,37 @@ func (s *APIServer) Close() error {
 }
 
 func (s *APIServer) CloseSystem() {
+	if err := s.Close(); err != nil {
+		slog.Error("api-server shutdown failed", slog.Any("error", err))
+	}
+	s.restartMu.Lock()
+	defer s.restartMu.Unlock()
+	if err := s.closePacketQueues(); err != nil {
+		slog.Error("packet queue shutdown failed", slog.Any("error", err))
+	}
 	if s.Server != nil {
-		s.Server.Close()
+		_ = s.Server.Close()
+	}
+	slog.Info("ua3f stopped")
+}
+
+// Removing a netfilter hook can flush packets in every queue in the
+// namespace. Drain all of our queues before removing the first hook.
+func (s *APIServer) closePacketQueues() error {
+	if server, ok := s.Server.(interface{ StopQueues() }); ok {
+		server.StopQueues()
 	}
 	if s.Desync != nil {
-		s.Desync.Close()
+		s.Desync.StopQueues()
 	}
+	var err error
 	if s.Helper != nil {
-		s.Helper.Close()
+		err = s.Helper.Close()
 	}
-	s.Close()
-	slog.Info("ua3f stopped")
+	if s.Desync != nil {
+		err = errors.Join(err, s.Desync.Close())
+	}
+	return err
 }
 
 func (s *APIServer) RestartSystem() error {
@@ -136,33 +157,45 @@ func (s *APIServer) RestartSystem() error {
 	if err != nil {
 		return err
 	}
-	slog.Info("config reloaded successfully")
-
-	if s.Server != nil {
-		if newServer, err := s.Server.Restart(newCfg); err != nil {
-			return err
-		} else {
-			s.Server = newServer
+	if err := s.restartServers(newCfg); err != nil {
+		// A failed reload must not leave the old rules pointing at unbound queues.
+		if restoreErr := s.restartServers(s.currentConfig()); restoreErr != nil {
+			return errors.Join(err, fmt.Errorf("restore previous config: %w", restoreErr))
 		}
-	}
-	if s.Desync != nil {
-		if newDesync, err := s.Desync.Restart(newCfg); err != nil {
-			return err
-		} else {
-			s.Desync = newDesync
-		}
-	}
-	if s.Helper != nil {
-		if newHelper, err := s.Helper.Restart(newCfg); err != nil {
-			return err
-		} else {
-			s.Helper = newHelper
-		}
+		return err
 	}
 	s.cfgMu.Lock()
 	s.cfg = newCfg
 	s.cfgMu.Unlock()
 	slog.Info("ua3f restarted successfully")
+	return nil
+}
+
+func (s *APIServer) restartServers(cfg *config.Config) error {
+	if err := s.closePacketQueues(); err != nil {
+		return err
+	}
+	if s.Server != nil {
+		newServer, err := s.Server.Restart(cfg)
+		if err != nil {
+			return err
+		}
+		s.Server = newServer
+	}
+	if s.Desync != nil {
+		newDesync := desync.New(cfg)
+		if err := newDesync.Start(); err != nil {
+			return err
+		}
+		s.Desync = newDesync
+	}
+	if s.Helper != nil {
+		newHelper := netlink.New(cfg)
+		if err := newHelper.Start(); err != nil {
+			return err
+		}
+		s.Helper = newHelper
+	}
 	return nil
 }
 

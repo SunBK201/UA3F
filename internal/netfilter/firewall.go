@@ -82,6 +82,8 @@ func init() {
 }
 
 type Firewall struct {
+	StartQueues func() error
+
 	Nftable    *knftables.Table
 	NftSetup   func() error
 	NftCleanup func() error
@@ -93,6 +95,13 @@ type Firewall struct {
 
 func (f *Firewall) Setup(cfg *config.Config) (err error) {
 	_ = f.Cleanup()
+	// Finish queue registration before any rule can send a packet to the
+	// same socket that is waiting for netlink configuration acknowledgments.
+	if f.StartQueues != nil {
+		if err := f.StartQueues(); err != nil {
+			return err
+		}
+	}
 	backend := detectFirewallBackend(cfg)
 	slog.Info("Setup firewall", slog.String("backend", backend))
 	slog.Debug("Exempt LAN CIDRs", slog.String("cidrs", fmt.Sprintf("%v", LAN_CIDRS)))
@@ -102,7 +111,7 @@ func (f *Firewall) Setup(cfg *config.Config) (err error) {
 			return fmt.Errorf("nftables setup function is nil")
 		}
 		err = f.NftSetup()
-		if f.NftWatch != nil {
+		if err == nil && f.NftWatch != nil {
 			f.NftWatch()
 		}
 	case IPT:
@@ -110,7 +119,7 @@ func (f *Firewall) Setup(cfg *config.Config) (err error) {
 			return fmt.Errorf("iptables setup function is nil")
 		}
 		err = f.IptSetup()
-		if f.IptWatch != nil {
+		if err == nil && f.IptWatch != nil {
 			f.IptWatch()
 		}
 	default:

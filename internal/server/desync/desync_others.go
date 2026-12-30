@@ -25,6 +25,8 @@ func (s *Server) Start() (err error) {
 	return nil
 }
 
+func (s *Server) StopQueues() {}
+
 func (s *Server) Close() (err error) {
 	return nil
 }

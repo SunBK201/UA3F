@@ -61,23 +61,23 @@ func (s *Server) Start() (err error) {
 		}
 	}
 
-	err = s.Firewall.Setup(s.mainCfg)
+	if s.cfg.TCPTS || s.cfg.TCPWIN || s.cfg.IPID {
+		s.StartQueues = s.nfqServer.Start
+	}
+	err = s.Setup(s.mainCfg)
 	if err != nil {
+		s.nfqServer.Close()
 		slog.Error("s.Firewall.Setup", slog.Any("error", err))
 		return err
 	}
 	slog.Info("Packet modification configuration", slog.Bool("ttl", s.cfg.TTL), slog.Uint64("ttl_value", uint64(s.cfg.TTLValue)), slog.Bool("tcpts", s.cfg.TCPTS), slog.Bool("ipid", s.cfg.IPID), slog.Bool("tcp_init_window", s.cfg.TCPWIN), slog.Bool("block_quic", s.cfg.BLOCKQUIC))
-	if s.cfg.TCPTS || s.cfg.TCPWIN || s.cfg.IPID {
-		return s.nfqServer.Start()
-	}
 	return nil
 }
 
 func (s *Server) Close() error {
-	s.tc.Close()
-	err := s.Firewall.Cleanup()
 	s.nfqServer.Close()
-	return err
+	_ = s.tc.Close()
+	return s.Cleanup()
 }
 
 func (s *Server) Restart(cfg *config.Config) (*Server, error) {

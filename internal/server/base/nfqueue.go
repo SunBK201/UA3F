@@ -1,3 +1,5 @@
+//go:build linux
+
 package base
 
 import (
@@ -8,8 +10,8 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"runtime"
-	"strings"
 	"sync"
+	"syscall"
 
 	nfq "github.com/florianl/go-nfqueue/v2"
 	"github.com/mdlayher/netlink"
@@ -21,8 +23,8 @@ type NfqHandler func(a *common.Packet)
 type NfqueueServer struct {
 	HandlePacket  NfqHandler
 	Nf            *nfq.Nfqueue
-	cancel        context.CancelFunc
-	attrChans     []chan *nfq.Attribute
+	mu            sync.Mutex
+	stop          func()
 	wg            sync.WaitGroup
 	NumWorkers    int
 	WorkerChanLen int
@@ -32,6 +34,11 @@ type NfqueueServer struct {
 }
 
 func (s *NfqueueServer) Start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stop != nil {
+		return fmt.Errorf("NFQUEUE %d is already running", s.QueueNum)
+	}
 	if s.QueueNum == 0 {
 		return fmt.Errorf("NfqueueServer.QueueNum is 0")
 	}
@@ -65,48 +72,67 @@ func (s *NfqueueServer) Start() error {
 	if err != nil {
 		return fmt.Errorf("nfq.Open: %w", err)
 	}
+	if err := configureQueueSocket(nf); err != nil {
+		_ = nf.Close()
+		return fmt.Errorf("configure NFQUEUE socket: %w", err)
+	}
 	s.Nf = nf
 
-	// Ignore ENOBUFS to prevent queue drop logs
-	// if err := nf.SetOption(netlink.NoENOBUFS, true); err != nil {
-	//	return fmt.Errorf("nf.SetOption: %w", err)
-	// }
-
-	err = nf.Con.SetReadBuffer(1024 * 1024 * 2)
-	if err != nil {
+	if err := nf.Con.SetReadBuffer(1024 * 1024 * 2); err != nil {
 		slog.Error("nf.Con.SetReadBuffer", slog.Any("error", err))
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	s.cancel = cancel
-
-	// Initialize worker channels and start worker goroutines
-	s.attrChans = make([]chan *nfq.Attribute, s.NumWorkers)
-	for i := 0; i < s.NumWorkers; i++ {
-		s.attrChans[i] = make(chan *nfq.Attribute, s.WorkerChanLen)
+	var dispatchMu sync.Mutex
+	channels := make([]chan *nfq.Attribute, s.NumWorkers)
+	for i := range channels {
+		channels[i] = make(chan *nfq.Attribute, s.WorkerChanLen)
 		s.wg.Add(1)
-		go s.worker(i, s.attrChans[i])
+		go s.worker(i, channels[i])
 	}
 
-	// Register callback function
+	// Stop dispatch before draining workers. Canceling go-nfqueue also
+	// unbinds the queue, so workers need to finish their verdicts first.
+	stop := func() {
+		dispatchMu.Lock()
+		for _, ch := range channels {
+			close(ch)
+		}
+		channels = nil
+		dispatchMu.Unlock()
+		s.wg.Wait()
+		cancel()
+		_ = nf.Close()
+		s.Nf = nil
+	}
+
 	err = nf.RegisterWithErrorFunc(ctx,
 		func(a nfq.Attribute) int {
-			select {
-			case s.attrChans[s.computeWorkerIndex(&a)] <- &a:
-			default:
-				// If worker channel is full, accept the packet to avoid blocking
-				slog.Warn("Worker channel full, accepting packet without processing")
+			if !attributeSanityCheck(&a) {
 				if a.PacketID != nil {
 					_ = nf.SetVerdict(*a.PacketID, nfq.NfAccept)
 				}
+				slog.Warn("Invalid nfq.Attribute received")
+				return 0
 			}
+			idx := s.computeWorkerIndex(&a)
+			dispatchMu.Lock()
+			defer dispatchMu.Unlock()
+			if channels != nil {
+				select {
+				case channels[idx] <- &a:
+					return 0
+				default:
+					slog.Warn("Worker channel full, accepting packet without processing")
+				}
+			}
+			_ = nf.SetVerdict(*a.PacketID, nfq.NfAccept)
 			return 0
 		},
 		func(e error) int {
-			if strings.Contains(e.Error(), "no buffer space available") {
+			if errors.Is(e, syscall.ENOBUFS) {
 				slog.Warn("No buffer space available, consider increasing the read buffer size to prevent packet drops")
-				err = nf.Con.SetReadBuffer(1024 * 1024 * 5)
-				if err != nil {
+				if err := nf.Con.SetReadBuffer(1024 * 1024 * 5); err != nil {
 					slog.Error("nf.Con.SetReadBuffer", slog.Any("error", err))
 				}
 			} else if errors.Is(ctx.Err(), context.Canceled) {
@@ -118,26 +144,19 @@ func (s *NfqueueServer) Start() error {
 		},
 	)
 	if err != nil {
+		stop()
 		return fmt.Errorf("nf.RegisterWithErrorFunc: %w", err)
 	}
+	s.stop = stop
 	return nil
 }
 
 func (s *NfqueueServer) Close() {
-	if s.cancel != nil {
-		s.cancel()
-	}
-
-	for i := 0; i < len(s.attrChans); i++ {
-		if s.attrChans[i] != nil {
-			close(s.attrChans[i])
-		}
-	}
-
-	s.wg.Wait()
-
-	if s.Nf != nil {
-		_ = s.Nf.Close()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stop != nil {
+		s.stop()
+		s.stop = nil
 	}
 }
 
@@ -146,13 +165,6 @@ func (s *NfqueueServer) worker(workerID int, aChan <-chan *nfq.Attribute) {
 	defer s.wg.Done()
 
 	for a := range aChan {
-		if ok := attributeSanityCheck(a); !ok {
-			if a.PacketID != nil {
-				_ = s.Nf.SetVerdict(*a.PacketID, nfq.NfAccept)
-			}
-			slog.Warn("Invalid nfq.Attribute received", slog.Int("workerID", workerID))
-			return
-		}
 		packet, err := common.NewPacket(a)
 		if err != nil {
 			slog.Error("NewPacket", slog.Int("workerID", workerID), slog.Any("error", err))
@@ -232,7 +244,7 @@ func ctIDFromCtBytes(ct []byte) uint32 {
 		return 0
 	}
 	for _, attr := range ctAttrs {
-		if attr.Type == 12 { // CTA_ID
+		if attr.Type == 12 && len(attr.Data) >= 4 { // CTA_ID
 			return binary.BigEndian.Uint32(attr.Data)
 		}
 	}

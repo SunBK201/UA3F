@@ -50,6 +50,7 @@ func New(cfg *config.Config, rw common.Rewriter, rc *statistics.Recorder) *Serve
 	}
 	s.nfqServer.HandlePacket = s.handlePacket
 	s.Firewall = netfilter.Firewall{
+		StartQueues: s.nfqServer.Start,
 		Nftable: &knftables.Table{
 			Name:   "UA3F",
 			Family: knftables.InetFamily,
@@ -64,33 +65,35 @@ func New(cfg *config.Config, rw common.Rewriter, rc *statistics.Recorder) *Serve
 	return s
 }
 
-func (s *Server) Start() (err error) {
-	err = s.Firewall.Setup(s.Cfg)
-	if err != nil {
+func (s *Server) Start() error {
+	if err := s.Setup(s.Cfg); err != nil {
+		s.nfqServer.Close()
 		slog.Error("s.Firewall.Setup", slog.Any("error", err))
 		return err
 	}
 	s.Recorder.Start()
-	return s.nfqServer.Start()
+	return nil
+}
+
+func (s *Server) StopQueues() {
+	s.nfqServer.Close()
 }
 
 func (s *Server) Close() error {
-	err := s.Firewall.Cleanup()
-	s.nfqServer.Close()
-	return err
+	s.StopQueues()
+	return s.Cleanup()
 }
 
 func (s *Server) Restart(cfg *config.Config) (common.Server, error) {
-	if err := s.Close(); err != nil {
-		return nil, err
-	}
-
 	newRewriter, err := rewrite.New(cfg, s.Recorder)
 	if err != nil {
 		slog.Error("rewrite.New", slog.Any("error", err))
 		return nil, err
 	}
 
+	if err := s.Close(); err != nil {
+		return nil, err
+	}
 	newServer := New(cfg, newRewriter, s.Recorder)
 	if err := newServer.Start(); err != nil {
 		return nil, err
